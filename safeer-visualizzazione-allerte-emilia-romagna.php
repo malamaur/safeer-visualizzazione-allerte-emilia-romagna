@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       SafeER Visualizzazione Allerte Emilia Romagna
  * Description:       Mostra il documento di allertamento pubblicato dalla Regione Emilia-Romagna (formato CAP) per la zona di allerta del Comune. Shortcode [allerta_meteo] e widget, grafica e parametri personalizzabili.
- * Version:           2.3.2
+ * Version:           2.3.3
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            Maurizio Malagoli
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 final class Allerta_Meteo_ER {
 
-	const VERSION  = '2.3.2';
+	const VERSION  = '2.3.3';
 	const ENDPOINT = 'https://allertameteo.regione.emilia-romagna.it/o/xmlcap';
 	const PORTAL   = 'https://allertameteo.regione.emilia-romagna.it/';
 	const BULLETINS       = 'https://allertameteo.regione.emilia-romagna.it/allerte-e-bollettini';
@@ -342,22 +342,42 @@ final class Allerta_Meteo_ER {
 			$onset = self::to_timestamp( (string) $info->onset );
 			$base  = $onset ? ( new DateTimeImmutable( '@' . $onset ) )->setTimezone( $tz )->setTime( 0, 0 ) : null;
 
+			$expires = self::to_timestamp( (string) $info->expires );
+
 			/*
-			 * Il documento regionale copre più giornate: ogni fenomeno ha un suffisso con la
-			 * finestra oraria contata dalla mezzanotte del giorno di inizio validità
-			 * (es. IDRAULICO_1224 = oggi, IDRAULICO_2436 = domani).
+			 * La Regione usa due formati:
+			 * - fenomeni con suffisso orario contato dalla mezzanotte del giorno di inizio
+			 *   validità (es. IDRAULICO_1224 = primo giorno, IDRAULICO_2436 = secondo giorno);
+			 * - fenomeni senza suffisso, con un solo valore valido per tutto il periodo
+			 *   da onset a expires (es. il documento del venerdì valido per tutto il fine settimana).
 			 */
-			$days = array();
+			$days     = array();
+			$plain    = array();
+			$suffixed = false;
 			foreach ( $info->parameter as $p ) {
 				$name  = strtoupper( trim( (string) $p->valueName ) );
 				$value = strtoupper( trim( (string) $p->value ) );
-				$day   = 0;
 				if ( preg_match( '/^(.+)_(\d{2})(\d{2})$/', $name, $m ) ) {
-					$name = $m[1];
-					$day  = intdiv( (int) $m[2], 24 );
+					$day      = intdiv( (int) $m[2], 24 );
+					$key      = $base ? $base->modify( '+' . $day . ' day' )->format( 'Y-m-d' ) : (string) $day;
+					$suffixed = true;
+					$days[ $key ][ $m[1] ] = $value;
+				} else {
+					$plain[ $name ] = $value;
 				}
-				$key = $base ? $base->modify( '+' . $day . ' day' )->format( 'Y-m-d' ) : (string) $day;
-				$days[ $key ][ $name ] = $value;
+			}
+			if ( $plain ) {
+				if ( $base ) {
+					$end = $expires ? $expires : $base->modify( '+1 day' )->getTimestamp();
+					$day = $base;
+					for ( $i = 0; $i < 7 && $day->getTimestamp() < $end; $i++ ) {
+						$key          = $day->format( 'Y-m-d' );
+						$days[ $key ] = array_merge( $plain, isset( $days[ $key ] ) ? $days[ $key ] : array() );
+						$day          = $day->modify( '+1 day' );
+					}
+				} else {
+					$days['0'] = $plain;
+				}
 			}
 			ksort( $days );
 
@@ -366,8 +386,9 @@ final class Allerta_Meteo_ER {
 				'headline'    => trim( (string) $info->headline ),
 				'description' => trim( (string) $info->description ),
 				'onset'       => $onset,
-				'expires'     => self::to_timestamp( (string) $info->expires ),
+				'expires'     => $expires,
 				'days'        => $days,
+				'suffixed'    => $suffixed,
 			);
 		}
 
@@ -483,9 +504,14 @@ final class Allerta_Meteo_ER {
 		foreach ( $wanted as $id => $day ) {
 			$key   = $day->format( 'Y-m-d' );
 			$found = self::day_in_doc( $doc, $s['zona'], $key );
-			if ( ! $found && 'domani' === $id ) {
-				// Di norma domani è già nel documento di oggi; in caso contrario provo a chiederlo.
-				$doc2  = self::get_document( $day->setTime( 12, 0 ) );
+			if ( ! $found ) {
+				/*
+				 * Oggi: quando il bollettino appena emesso vale solo da domani, la giornata di oggi
+				 * è nel documento precedente, che chiedo al servizio per l'inizio della giornata.
+				 * Domani: di norma è già nel documento in vigore; in caso contrario lo chiedo.
+				 */
+				$at    = 'oggi' === $id ? $day->setTime( 0, 5 ) : $day->setTime( 12, 0 );
+				$doc2  = self::get_document( $at );
 				$found = is_wp_error( $doc2 ) ? null : self::day_in_doc( $doc2, $s['zona'], $key );
 			}
 			$cols[] = array(
@@ -514,7 +540,8 @@ final class Allerta_Meteo_ER {
 			'doc'    => $doc,
 			'zone'   => $zone,
 			'params' => $zone['days'][ $key ],
-			'note'   => self::note_for_day( $doc['note'], (int) $index ),
+			// La nota si divide per giorno solo nei documenti con i fenomeni a suffisso.
+			'note'   => empty( $zone['suffixed'] ) ? trim( (string) $doc['note'] ) : self::note_for_day( $doc['note'], (int) $index ),
 		);
 	}
 
@@ -581,16 +608,16 @@ final class Allerta_Meteo_ER {
 		}
 		$ref_text = $ref_days ? implode( ' e ', $ref_days ) : '';
 
-		$doc = null;
-		foreach ( $cols as $c ) {
-			if ( $c['doc'] ) {
-				$doc = $c['doc'];
-				break;
-			}
-		}
+		// Numero ed emissione: l'ultimo documento emesso; se non disponibile, quello di una colonna.
+		$doc = self::get_document();
+		$doc = is_wp_error( $doc ) ? null : $doc;
 		if ( ! $doc ) {
-			$any = self::get_document();
-			$doc = is_wp_error( $any ) ? null : $any;
+			foreach ( $cols as $c ) {
+				if ( $c['doc'] ) {
+					$doc = $c['doc'];
+					break;
+				}
+			}
 		}
 		$style   = self::style_vars( $s );
 		$classes = 'amer' . ( $s['sfondo_img'] ? ' amer--img' : '' ) . ( $s['mostra_campana'] ? '' : ' amer--nobell' );

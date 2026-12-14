@@ -4,7 +4,7 @@ Tags: weather, alerts, civil protection, emilia-romagna, cap
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.3.2
+Stable tag: 2.3.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -98,6 +98,11 @@ the column shows "N.D." (not available).
 4. The settings page with the live preview.
 
 == Changelog ==
+
+= 2.3.3 =
+* Fix: "today" was empty (N.D.) when the bulletin just issued is valid only from tomorrow. Today's data is now read from the previous bulletin.
+* Fix: bulletins without per-day suffixes (one value for the whole validity period, e.g. a weekend bulletin) now apply to every day they cover.
+* The bulletin number and issue date always refer to the latest bulletin issued; each Info window shows the bulletin of its day.
 
 = 2.3.2 =
 * The Info window now ends with a link to the official document (PDF) issued by the Region. If the PDF cannot be found, the link points to the "Allerte e bollettini" page of the regional portal. It can be turned off in the settings or with the `pdf="no"` shortcode attribute.
